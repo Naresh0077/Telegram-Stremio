@@ -29,6 +29,7 @@ from Backend.helper.exceptions import FileNotFound
 from Backend.helper import explorer_thumbs as TH
 from Backend.helper.encrypt import encode_string
 from Backend.helper.explorer import (
+    split_media_info,
     KINDS, configured_channels, extract_media, get_indexer, get_store, parse_fid,
 )
 from Backend.helper.settings_manager import SettingsManager
@@ -86,8 +87,15 @@ async def _dl_path(doc: dict) -> str:
     token = tokens[0].get("token") if tokens else None
     if not token:
         raise HTTPException(status_code=409, detail="No API token found. Please create an API token on the Dashboard page first.")
-    stream_id = await encode_string({"chat_id": int(chat[4:]), "msg_id": int(doc["msg_id"])})
-    return f"/dl/{token}/{stream_id}/{quote(doc['name'] or 'stream', safe='')}"
+    name = doc["name"] or "stream"
+    if doc.get("split_key"):
+        #----- Split video: same stream id the admin panel builds for manually added split files
+        parts = await get_store().split_parts(doc)
+        stream_id = await encode_string({"parts": [{"chat_id": int(chat[4:]), "msg_id": int(p["msg_id"])} for p in parts]})
+        name = (split_media_info(name) or (name,))[0]
+    else:
+        stream_id = await encode_string({"chat_id": int(chat[4:]), "msg_id": int(doc["msg_id"])})
+    return f"/dl/{token}/{stream_id}/{quote(name, safe='')}"
 
 
 def _img_put(fid: str, data: bytes, mime: str) -> None:
@@ -260,6 +268,7 @@ async def api_delete_files(payload: dict, _: bool = Depends(require_auth)):
     except ValueError as e:
         _err(e)
     store = get_store()
+    fids = await store.expand_split_fids(fids)        # deleting a split file removes all of its parts
     by_chat: dict = {}
     for f in fids:
         chat_id, msg_id = parse_fid(f)
@@ -319,7 +328,7 @@ async def api_links(fid: str, request: Request, _: bool = Depends(require_auth))
 async def vlc_playlist(fid: str, request: Request, _: bool = Depends(require_auth)):
     doc = await _doc_or_404(fid)
     path = await _dl_path(doc)
-    title = doc["name"].replace("\n", " ").replace("\r", " ")
+    title = (split_media_info(doc["name"]) or (doc["name"],))[0].replace("\n", " ").replace("\r", " ")
     body = f"#EXTM3U\r\n#EXTINF:{doc.get('duration') or -1},{title}\r\n{_public_base(request)}{path}\r\n"
     return Response(content=body, media_type="audio/x-mpegurl", headers={
         "Content-Disposition": _content_disposition("play.m3u", "attachment"),
