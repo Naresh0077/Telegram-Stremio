@@ -23,6 +23,31 @@ def _luma(frame) -> float:
     return sum(sample) / len(sample)
 
 
+def _upright(frame):
+    """Phone / screen recordings are often stored sideways with a rotation flag (display matrix) that players obey.
+    Turn the decoded frame the same way so the thumbnail matches how the video really plays. Any failure -> frame as is."""
+    try:
+        rot = int(round(float(getattr(frame, "rotation", 0) or 0))) % 360
+        chain = {90: ["transpose=2"], 180: ["hflip", "vflip"], 270: ["transpose=1"]}.get(rot)
+        if not chain:
+            return frame
+        graph = av.filter.Graph()
+        node = src = graph.add_buffer(width=frame.width, height=frame.height, format=frame.format,
+                                      time_base=Fraction(1, 25))
+        for spec in chain:
+            name, _, args = spec.partition("=")
+            nxt = graph.add(name, args) if args else graph.add(name)
+            node.link_to(nxt)
+            node = nxt
+        sink = graph.add("buffersink")
+        node.link_to(sink)
+        graph.configure()
+        src.push(frame)
+        return sink.pull()
+    except Exception:
+        return frame
+
+
 def _encode_jpeg(frame, width: int = THUMB_WIDTH) -> bytes:
     sar = float(frame.sample_aspect_ratio) if getattr(frame, "sample_aspect_ratio", None) else 1.0
     if not sar or sar <= 0:
@@ -62,7 +87,7 @@ def grab_frame(url: str, width: int = THUMB_WIDTH):
                 break
             if n >= 75:
                 break
-        return _encode_jpeg(first, width) if first is not None else None
+        return _encode_jpeg(_upright(first), width) if first is not None else None
 
 
 def main(argv) -> int:
