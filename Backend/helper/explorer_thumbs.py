@@ -41,7 +41,7 @@ _writes = 0
 
 # ----------------------------------------------------------------------------------------------- disk cache
 def _path(fid: str) -> str:
-    return os.path.join(CACHE_DIR, hashlib.sha1(fid.encode()).hexdigest() + ".jpg")
+    return os.path.join(CACHE_DIR, hashlib.sha1((fid + "|upright1").encode()).hexdigest() + ".jpg")
 
 
 def cached(fid: str) -> Optional[bytes]:
