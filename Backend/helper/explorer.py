@@ -39,6 +39,8 @@ ARCHIVE_EXT = {"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "iso", "zst"
 DOC_EXT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp", "csv", "json",
            "xml", "html", "htm", "epub", "mobi", "azw3", "log", "nfo", "yaml", "yml", "ini", "cbz", "cbr"}
 SPLIT_PART_RE = re.compile(r"\.\d{3}$")
+#----- "movie.mp4.001" -> base "movie.mp4", inner ext "mp4", part 1 (only video/audio parts are merged into one entry)
+SPLIT_MEDIA_RE = re.compile(r"^(?P<base>.+\.(?P<ext>[A-Za-z0-9]{2,5}))\.(?P<num>\d{3})$")
 FID_RE = re.compile(r"^-?\d+_\d+$")
 MEDIA_ATTRS = ("video", "audio", "voice", "video_note", "animation", "document", "photo")
 
@@ -70,11 +72,39 @@ def ext_of(name: str) -> str:
 
 
 #----- Map a file to one of KINDS
+def split_media_info(name: str) -> Optional[Tuple[str, str, int]]:
+    """(base name, inner extension, part number) when `name` is a split video/audio part like movie.mp4.001, else None."""
+    m = SPLIT_MEDIA_RE.match((name or "").strip())
+    if not m:
+        return None
+    ext = m.group("ext").lower()
+    if ext not in VIDEO_EXT and ext not in AUDIO_EXT:
+        return None
+    return m.group("base"), ext, int(m.group("num"))
+
+
+#----- Extra index fields for a split part (empty dict when the name is not one)
+def split_fields(name: str, chat_id: int, topic_id: Optional[int]) -> dict:
+    info = split_media_info(name)
+    if not info:
+        return {}
+    base, ext, num = info
+    return {
+        "split_key": f"{int(chat_id)}|{topic_id or 0}|{base.lower()}",
+        "part_no": num,
+        "ext": ext,
+        "kind": "video" if ext in VIDEO_EXT else "audio",
+    }
+
+
 def classify(name: str, mime: str, attr: str) -> str:
     ext = ext_of(name)
     mime = (mime or "").lower()
     if ext in SUBTITLE_EXT:
         return "subtitle"
+    info = split_media_info(name)
+    if info:
+        return "video" if info[1] in VIDEO_EXT else "audio"
     if SPLIT_PART_RE.search(name or ""):
         return "archive"
     if attr in ("video", "animation", "video_note"):
@@ -157,7 +187,8 @@ def message_to_doc(message, channel_name: str = "", topic_name: str = "") -> Opt
     date = getattr(message, "date", None)
     if isinstance(date, datetime) and date.tzinfo is not None:
         date = date.astimezone(timezone.utc).replace(tzinfo=None)
-    return {
+    topic_id = topic_id_of(message)
+    doc = {
         "_id": make_fid(chat_id, msg_id),
         "chat_id": chat_id,
         "msg_id": msg_id,
@@ -177,9 +208,11 @@ def message_to_doc(message, channel_name: str = "", topic_name: str = "") -> Opt
         "has_thumb": bool(getattr(obj, "thumbs", None)) or attr == "photo",
         "synthetic_name": synthetic,
         "channel_name": channel_name or "",
-        "topic_id": topic_id_of(message),
+        "topic_id": topic_id,
         "topic_name": topic_name or "",
     }
+    doc.update(split_fields(name, chat_id, topic_id))
+    return doc
 
 
 #----- JSON-friendly view of an index document
@@ -248,9 +281,48 @@ class ExplorerStore:
             await f.create_index([("fav", 1)])
             await f.create_index([("chat_id", 1), ("topic_id", 1)])
             await f.create_index([("chat_id", 1), ("topic_name", 1), ("name", 1)])
+            await f.create_index([("split_key", 1), ("part_no", 1)], sparse=True)
             self._indexes_ready = True
+            await self.backfill_splits()
         except Exception as e:
             LOGGER.warning(f"[Explorer] index creation failed: {e}")
+
+    #----- One-time: mark already indexed "name.mp4.001" style files as split parts
+    async def backfill_splits(self) -> None:
+        try:
+            if await self.state.find_one({"_id": "split_backfill_v1"}):
+                return
+            n = 0
+            async for d in self.files.find({"name_lc": {"$regex": r"\.\d{3}$"}, "split_key": {"$exists": False}},
+                                           {"name": 1, "chat_id": 1, "topic_id": 1}):
+                sf = split_fields(d.get("name", ""), d["chat_id"], d.get("topic_id"))
+                if sf:
+                    await self.files.update_one({"_id": d["_id"]}, {"$set": sf})
+                    n += 1
+            await self.state.update_one({"_id": "split_backfill_v1"}, {"$set": {"done_at": _now(), "marked": n}}, upsert=True)
+            if n:
+                LOGGER.info(f"[Explorer] marked {n} split video/audio parts")
+        except Exception as e:
+            LOGGER.warning(f"[Explorer] split backfill failed: {e}")
+
+    #----- All parts of the split file that `doc` belongs to, in order
+    async def split_parts(self, doc: dict) -> List[dict]:
+        key = doc.get("split_key")
+        if not key:
+            return [doc]
+        return [d async for d in self.files.find({"split_key": key}).sort("part_no", 1)]
+
+    #----- Add every sibling part of the given file ids (used by delete)
+    async def expand_split_fids(self, fids: List[str]) -> List[str]:
+        out = list(dict.fromkeys(fids))
+        keys = set()
+        async for d in self.files.find({"_id": {"$in": list(fids)}, "split_key": {"$exists": True}}, {"split_key": 1}):
+            keys.add(d["split_key"])
+        if keys:
+            async for d in self.files.find({"split_key": {"$in": list(keys)}}, {"_id": 1}):
+                if d["_id"] not in out:
+                    out.append(d["_id"])
+        return out
 
     #----- Index writes
     async def upsert_doc(self, doc: dict) -> None:
@@ -305,7 +377,7 @@ class ExplorerStore:
     @staticmethod
     def build_query(kind: str = "", channel: Optional[int] = None, folder_id: Optional[str] = None,
                     fav: bool = False, q: str = "", ext: str = "", topic: Optional[int] = None) -> dict:
-        query: Dict[str, Any] = {}
+        query: Dict[str, Any] = {"part_no": {"$not": {"$gt": 1}}}      # split files show once (part 1 stands for all parts)
         if kind and kind != "all":
             query["kind"] = kind
         if channel is not None:
@@ -341,13 +413,31 @@ class ExplorerStore:
         }.get(sort, [("date", -1)])
         total = await self.files.count_documents(query)
         cursor = self.files.find(query).sort(sort_spec).skip((page - 1) * limit).limit(limit)
-        items = [public_doc(d) async for d in cursor]
+        docs = [d async for d in cursor]
+        totals: Dict[str, List[int]] = {}
+        keys = list({d["split_key"] for d in docs if d.get("split_key")})
+        if keys:
+            async for row in self.files.aggregate([
+                {"$match": {"split_key": {"$in": keys}}},
+                {"$group": {"_id": "$split_key", "n": {"$sum": 1}, "size": {"$sum": "$size"}}},
+            ]):
+                totals[row["_id"]] = [row["n"], row["size"]]
+        items = []
+        for d in docs:
+            item = public_doc(d)
+            info = split_media_info(d.get("name", ""))
+            if info and d.get("split_key") in totals:
+                item["name"] = info[0]
+                item["parts"] = totals[d["split_key"]][0]
+                item["size"] = totals[d["split_key"]][1]
+            items.append(item)
         return {"items": items, "total": total, "page": page, "limit": limit,
                 "pages": max(1, -(-total // limit))}
 
     async def summary(self) -> dict:
         kinds = {k: 0 for k in KINDS}
-        async for row in self.files.aggregate([{"$group": {"_id": "$kind", "n": {"$sum": 1}}}]):
+        async for row in self.files.aggregate([{"$match": {"part_no": {"$not": {"$gt": 1}}}},
+                                               {"$group": {"_id": "$kind", "n": {"$sum": 1}}}]):
             kinds[row["_id"] or "other"] = row["n"]
         channels = []
         async for row in self.files.aggregate([
@@ -368,7 +458,7 @@ class ExplorerStore:
                            "name": row.get("name") or ("General" if tid == 1 else f"Topic {tid}"),
                            "count": row["n"], "size": row.get("size", 0)})
         favs = await self.files.count_documents({"fav": True})
-        total = await self.files.count_documents({})
+        total = await self.files.count_documents({"part_no": {"$not": {"$gt": 1}}})
         return {"total": total, "kinds": kinds, "channels": channels, "favorites": favs, "topics": topics,
                 "folders": await self.list_folders()}
 
@@ -376,7 +466,7 @@ class ExplorerStore:
     async def list_folders(self) -> List[dict]:
         out = []
         async for f in self.folders.find({}).sort("name_lc", 1):
-            n = await self.files.count_documents({"folder_id": f["_id"]})
+            n = await self.files.count_documents({"folder_id": f["_id"], "part_no": {"$not": {"$gt": 1}}})
             out.append({"id": f["_id"], "name": f["name"], "parent_id": f.get("parent_id"), "count": n})
         return out
 
